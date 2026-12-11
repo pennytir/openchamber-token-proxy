@@ -1,0 +1,296 @@
+// The LLM proxy server.
+//
+// Listens on a fixed port (default 21778). OpenCode's provider baseURL points
+// here. Every request body with tool_result content is compressed, optional
+// caveman/ponytail prompts are injected, then the request forwards upstream and
+// the response streams back untouched. `X-Token-Proxy: off` on a request
+// bypasses compression and injection for that single call, like 9router's
+// X-9Router-Token-Saver.
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+
+import { compressRequest } from "./compress.js";
+import { injectPrompts } from "./inject.js";
+import type { Logger } from "./logging.js";
+import { joinUpstreamUrl, type TokenProxySettings } from "./settings.js";
+
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+export type ProxyDeps = {
+  settings: () => TokenProxySettings;
+  logger: Logger;
+};
+
+export type ProxyHandle = {
+  server: Server;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+};
+
+const HOP_BY_HOP = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "expect",
+  "content-length", // recomputed for the rewritten body
+  "accept-encoding", // identity keeps response byte counts honest
+]);
+
+function readBody(request: IncomingMessage, cap: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > cap) {
+        request.destroy();
+        reject(new Error("Request body exceeds 64 MiB"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => resolve(Buffer.concat(chunks)));
+    request.on("error", reject);
+  });
+}
+
+function isChatPath(path: string): boolean {
+  return path.endsWith("/chat/completions") || path.endsWith("/messages") || path.endsWith("/responses");
+}
+
+function writeJsonError(res: ServerResponse, status: number, message: string): void {
+  if (!res.headersSent) {
+    res.writeHead(status, { "Content-Type": "application/json" });
+  }
+  res.end(JSON.stringify({ error: { message, type: "token_proxy_error" } }));
+}
+
+async function forward(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body: Buffer,
+): Promise<Response> {
+  return fetch(url, {
+    method,
+    headers,
+    body: body.length > 0 ? body : undefined,
+  });
+}
+
+/**
+ * Create the proxy. `start()` resolves once the port is bound; `stop()` closes.
+ */
+export function createProxy(deps: ProxyDeps): ProxyHandle {
+  const { settings, logger } = deps;
+
+  const server = createServer((req, res) => {
+    void handle(req, res).catch((error: Error) => {
+      const entry = {
+        ts: new Date().toISOString(),
+        method: req.method ?? "?",
+        path: req.url ?? "?",
+        model: null,
+        status: 502,
+        durationMs: 0,
+        bytesIn: 0,
+        bytesOut: 0,
+        savedBytes: 0,
+        responseBytes: 0,
+        filters: [] as string[],
+        prompts: [] as string[],
+        toolCalls: 0,
+        error: error.message,
+      };
+      logger.recordRequest(entry);
+      writeJsonError(res, 502, `token-proxy: ${error.message}`);
+    });
+  });
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const started = Date.now();
+    const method = req.method ?? "GET";
+    const path = req.url ?? "/";
+    const current = settings();
+
+    const headers: Record<string, string> = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined) continue;
+      if (HOP_BY_HOP.has(key.toLowerCase())) continue;
+      headers[key] = Array.isArray(value) ? value.join(", ") : String(value);
+    }
+
+    const bypass =
+      (current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off") ||
+      !current.proxy.enabled;
+
+    const raw = await readBody(req, MAX_BODY_BYTES);
+    let out = raw;
+
+    let model: string | null = null;
+    const filtersHit: string[] = [];
+    const promptsHit: string[] = [];
+    let toolCalls = 0;
+
+    if (!bypass && raw.length > 0 && isChatPath(path)) {
+      try {
+        const body = JSON.parse(raw.toString("utf8")) as unknown;
+        if (body && typeof body === "object" && "model" in body && typeof (body as { model?: unknown }).model === "string") {
+          model = (body as { model: string }).model;
+        }
+
+        const compress = compressRequest(body, current);
+        if (compress) {
+          logger.recordCompression(compress);
+          const names = Array.from(new Set(compress.hits.map((h) => h.filter)));
+          filtersHit.push(...names);
+          toolCalls = compress.hits.length;
+        }
+        promptsHit.push(...injectPrompts(body, path, current));
+
+        const rewritten = JSON.stringify(body);
+        if (rewritten !== raw.toString("utf8")) {
+          out = Buffer.from(rewritten, "utf8");
+        }
+      } catch {
+        // Not JSON, or a shape we don't understand → forward untouched.
+        out = raw;
+      }
+    }
+
+    if (current.upstream.baseUrl === "") {
+      logger.recordRequest({
+        ts: new Date().toISOString(),
+        method,
+        path,
+        model,
+        status: 502,
+        durationMs: Date.now() - started,
+        bytesIn: raw.length,
+        bytesOut: out.length,
+        savedBytes: raw.length - out.length,
+        responseBytes: 0,
+        filters: filtersHit,
+        prompts: promptsHit,
+        toolCalls,
+        error: "Upstream base URL is not configured",
+      });
+      writeJsonError(res, 502, "token-proxy: set the upstream base URL in the Token Proxy panel");
+      return;
+    }
+
+    // Auth: passthrough wins unless disabled; a stored key fills the gap.
+    if (!current.upstream.passthroughAuth && current.upstream.apiKey) {
+      headers.authorization = `Bearer ${current.upstream.apiKey}`;
+    } else if (!headers.authorization && current.upstream.apiKey) {
+      headers.authorization = `Bearer ${current.upstream.apiKey}`;
+    }
+    headers["content-length"] = String(out.length);
+
+    const url = joinUpstreamUrl(current.upstream.baseUrl, path);
+
+    let upstream: Response;
+    try {
+      upstream = await forward(url, method, headers, out);
+    } catch (error) {
+      const message = (error as Error)?.message ?? "upstream unreachable";
+      logger.recordRequest({
+        ts: new Date().toISOString(),
+        method,
+        path,
+        model,
+        status: 502,
+        durationMs: Date.now() - started,
+        bytesIn: raw.length,
+        bytesOut: out.length,
+        savedBytes: raw.length - out.length,
+        responseBytes: 0,
+        filters: filtersHit,
+        prompts: promptsHit,
+        toolCalls,
+        error: message,
+      });
+      writeJsonError(res, 502, `token-proxy: upstream unreachable (${message})`);
+      return;
+    }
+
+    const responseHeaders: Record<string, string> = {};
+    upstream.headers.forEach((value, key) => {
+      if (HOP_BY_HOP.has(key.toLowerCase())) return;
+      responseHeaders[key] = value;
+    });
+
+    res.writeHead(upstream.status, responseHeaders);
+
+    let responseBytes = 0;
+    if (upstream.body) {
+      const counter = new TransformCounter((n) => {
+        responseBytes += n;
+      });
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      nodeStream.pipe(counter).pipe(res);
+      await new Promise<void>((resolve) => {
+        counter.on("end", resolve);
+        counter.on("error", resolve);
+        res.on("close", resolve);
+      });
+    } else {
+      res.end();
+    }
+
+    logger.recordRequest({
+      ts: new Date().toISOString(),
+      method,
+      path,
+      model,
+      status: upstream.status,
+      durationMs: Date.now() - started,
+      bytesIn: raw.length,
+      bytesOut: out.length,
+      savedBytes: raw.length - out.length,
+      responseBytes,
+      filters: filtersHit,
+      prompts: promptsHit,
+      toolCalls,
+      error: null,
+    });
+  }
+
+  return {
+    server,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(settings().proxy.port, "127.0.0.1", () => resolve());
+      });
+    },
+    stop() {
+      return new Promise((resolve) => {
+        // Node 18.2+: drop keep-alive sockets so close() isn't held up.
+        (server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+        server.close(() => resolve());
+        setTimeout(resolve, 250);
+      });
+    },
+  };
+}
+
+import { Transform } from "node:stream";
+
+class TransformCounter extends Transform {
+  constructor(private onChunk: (n: number) => void) {
+    super();
+  }
+  override _transform(chunk: Buffer, _encoding: string, callback: () => void): void {
+    this.onChunk(chunk.length);
+    this.push(chunk);
+    callback();
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "token-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenChamber extension: HTTP LLM token-saver proxy. Compresses tool_result content in every request (9router RTK port), optional caveman/ponytail prompt injection, settings, stats, and tool-call logging.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pennytir/openchamber-token-proxy.git"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.7.1"
+    },
+    "id": "token-proxy",
+    "name": "Token Proxy",
+    "icon": "globe",
+    "contributes": {
+      "panel": {
+        "id": "token-proxy",
+        "name": "Token Proxy",
+        "icon": "globe",
+        "entry": "panel/index.html"
+      },
+      "page": true,
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      },
+      "capabilities": [
+        "service"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "openchamber-guest-bundle panel/main.ts panel/main.js && openchamber-guest-bundle --node service/main.ts service/main.js",
+    "build:panel": "openchamber-guest-bundle panel/main.ts panel/main.js",
+    "build:service": "openchamber-guest-bundle --node service/main.ts service/main.js",
+    "validate": "node scripts/validate-manifest.mjs",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.7.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4"
+  }
+}
