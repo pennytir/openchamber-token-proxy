@@ -1672,6 +1672,10 @@ var HOP_BY_HOP = new Set([
   "content-length",
   "accept-encoding"
 ]);
+var DECODED_ENCODINGS = new Set(["gzip", "deflate", "br"]);
+function isDecodedEncoding(value) {
+  return value.split(",").every((part) => DECODED_ENCODINGS.has(part.trim().toLowerCase()));
+}
 function readBody(request, cap) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -1742,6 +1746,7 @@ function createProxy(deps) {
         continue;
       headers[key] = Array.isArray(value) ? value.join(", ") : String(value);
     }
+    headers["accept-encoding"] = "identity";
     const bypass = current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off" || !current.proxy.enabled;
     const raw = await readBody(req, MAX_BODY_BYTES);
     let out = raw;
@@ -1826,7 +1831,10 @@ function createProxy(deps) {
     }
     const responseHeaders = {};
     upstream.headers.forEach((value, key) => {
-      if (HOP_BY_HOP.has(key.toLowerCase()))
+      const name = key.toLowerCase();
+      if (HOP_BY_HOP.has(name))
+        return;
+      if (name === "content-encoding" && isDecodedEncoding(value))
         return;
       responseHeaders[key] = value;
     });
@@ -1841,11 +1849,24 @@ function createProxy(deps) {
           responseHead += chunk.subarray(0, 1000 - responseHead.length).toString("utf8");
       });
       const nodeStream = Readable.fromWeb(upstream.body);
+      const fail = () => {
+        nodeStream.destroy();
+        counter.destroy();
+        if (!res.writableEnded)
+          res.destroy();
+      };
+      nodeStream.on("error", fail);
+      counter.on("error", fail);
+      res.on("error", fail);
+      res.on("close", () => {
+        nodeStream.destroy();
+        counter.destroy();
+      });
       nodeStream.pipe(counter).pipe(res);
       await new Promise((resolve) => {
         counter.on("end", resolve);
         counter.on("error", resolve);
-        res.on("close", resolve);
+        counter.on("close", resolve);
       });
     } else {
       res.end();

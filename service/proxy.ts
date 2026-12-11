@@ -43,6 +43,15 @@ const HOP_BY_HOP = new Set([
   "accept-encoding", // identity keeps response byte counts honest
 ]);
 
+// Content encodings Node's fetch decodes before the body reaches us.
+const DECODED_ENCODINGS = new Set(["gzip", "deflate", "br"]);
+
+function isDecodedEncoding(value: string): boolean {
+  return value
+    .split(",")
+    .every((part) => DECODED_ENCODINGS.has(part.trim().toLowerCase()));
+}
+
 function readBody(request: IncomingMessage, cap: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -126,6 +135,10 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
       if (HOP_BY_HOP.has(key.toLowerCase())) continue;
       headers[key] = Array.isArray(value) ? value.join(", ") : String(value);
     }
+    // fetch() adds its own accept-encoding when the header is absent, so ask for
+    // identity explicitly: a compressed upstream body would be decoded by fetch
+    // and the content-encoding header would then lie to the client.
+    headers["accept-encoding"] = "identity";
 
     const bypass =
       (current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off") ||
@@ -227,7 +240,11 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
 
     const responseHeaders: Record<string, string> = {};
     upstream.headers.forEach((value, key) => {
-      if (HOP_BY_HOP.has(key.toLowerCase())) return;
+      const name = key.toLowerCase();
+      if (HOP_BY_HOP.has(name)) return;
+      // fetch() already decoded a compressed body; forwarding the header makes
+      // the client try to decode plain bytes again and tear the request down.
+      if (name === "content-encoding" && isDecodedEncoding(value)) return;
       responseHeaders[key] = value;
     });
 
@@ -245,11 +262,25 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
         },
       );
       const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      // pipe() forwards data, not errors: one unhandled upstream reset would
+      // throw out of the host process and kill every in-flight connection.
+      const fail = () => {
+        nodeStream.destroy();
+        counter.destroy();
+        if (!res.writableEnded) res.destroy();
+      };
+      nodeStream.on("error", fail);
+      counter.on("error", fail);
+      res.on("error", fail);
+      res.on("close", () => {
+        nodeStream.destroy();
+        counter.destroy();
+      });
       nodeStream.pipe(counter).pipe(res);
       await new Promise<void>((resolve) => {
         counter.on("end", resolve);
         counter.on("error", resolve);
-        res.on("close", resolve);
+        counter.on("close", resolve);
       });
     } else {
       res.end();

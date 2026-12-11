@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 
 import {
   DEFAULT_SETTINGS,
@@ -171,9 +172,12 @@ describe("injection", () => {
 // ---- e2e: full proxy against a mock upstream ------------------------------
 
 const home = mkdtempSync(join(tmpdir(), "token-proxy-test-"));
+const PROXY_URL = "http://127.0.0.1:39119";
 let app;
 let upstreamBody: unknown;
 let upstreamAuth: string | undefined;
+let upstreamGzip = false;
+let upstreamReset = false;
 
 const upstream = createServer((req, res) => {
   let data = "";
@@ -185,8 +189,21 @@ const upstream = createServer((req, res) => {
     } catch {
       upstreamBody = data;
     }
+    if (upstreamReset) {
+      upstreamReset = false;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: partial\n\n");
+      setTimeout(() => res.destroy(), 10);
+      return;
+    }
+    const payload = JSON.stringify({ id: "x", choices: [{ message: { role: "assistant", content: "hi" } }] });
+    if (upstreamGzip) {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+      res.end(gzipSync(payload));
+      return;
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ id: "x", choices: [{ message: { role: "assistant", content: "hi" } }] }));
+    res.end(payload);
   });
 });
 
@@ -197,7 +214,10 @@ beforeAll(async () => {
   mkdirSync(join(file, ".."), { recursive: true });
   writeFileSync(
     file,
-    JSON.stringify({ upstream: { baseUrl: "http://127.0.0.1:39117", apiKey: "test-key", passthroughAuth: false } }),
+    JSON.stringify({
+      proxy: { port: 39119 },
+      upstream: { baseUrl: "http://127.0.0.1:39117", apiKey: "test-key", passthroughAuth: false },
+    }),
   );
   await new Promise<void>((resolve) => upstream.listen(39117, "127.0.0.1", resolve));
   const { createApp } = await import("../service/main.js");
@@ -220,7 +240,7 @@ describe("e2e proxy", () => {
         { role: "user", content: "summarize" },
       ],
     };
-    const response = await fetch("http://127.0.0.1:21778/v1/chat/completions", {
+    const response = await fetch(`${PROXY_URL}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -251,7 +271,7 @@ describe("e2e proxy", () => {
       ],
     };
     const before = app.logger.aggregates().requests;
-    await fetch("http://127.0.0.1:21778/v1/chat/completions", {
+    await fetch(`${PROXY_URL}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-token-proxy": "off" },
       body: JSON.stringify(body),
@@ -261,6 +281,40 @@ describe("e2e proxy", () => {
     );
     expect(toolMsg.content).toBe(BIG_TOOL_RESULT);
     expect(app.logger.aggregates().requests).toBe(before + 1);
+  });
+
+  test("gzip upstream response is not re-labeled for the client", async () => {
+    upstreamGzip = true;
+    try {
+      const response = await fetch(`${PROXY_URL}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(response.headers.get("content-encoding")).toBeNull();
+      expect(await response.json()).toEqual({ id: "x", choices: [{ message: { role: "assistant", content: "hi" } }] });
+    } finally {
+      upstreamGzip = false;
+    }
+  });
+
+  test("upstream reset mid-stream keeps the proxy alive", async () => {
+    upstreamReset = true;
+    await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    })
+      .then((r) => r.text())
+      .catch(() => undefined);
+
+    const response = await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: "x", choices: [{ message: { role: "assistant", content: "hi" } }] });
   });
 
   test("rpc health and settings with auth", async () => {
@@ -277,7 +331,7 @@ describe("e2e proxy", () => {
     const put = await fetch("http://127.0.0.1:39118/rpc/settings", {
       method: "PUT",
       headers: { authorization: "Bearer test-token", "Content-Type": "application/json" },
-      body: JSON.stringify({ caveman: { enabled: true, level: "ultra" } }),
+      body: JSON.stringify({ proxy: { port: 39119 }, caveman: { enabled: true, level: "ultra" } }),
     });
     const saved = (await put.json()) as { success: boolean; data: { caveman: { enabled: boolean }; upstream: { hasApiKey: boolean } } };
     expect(saved.success).toBe(true);
