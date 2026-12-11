@@ -234,10 +234,16 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
     res.writeHead(upstream.status, responseHeaders);
 
     let responseBytes = 0;
+    let responseHead = "";
     if (upstream.body) {
-      const counter = new TransformCounter((n) => {
-        responseBytes += n;
-      });
+      const counter = new TransformCounter(
+        (n) => {
+          responseBytes += n;
+        },
+        (chunk) => {
+          if (responseHead.length < 1000) responseHead += chunk.subarray(0, 1000 - responseHead.length).toString("utf8");
+        },
+      );
       const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
       nodeStream.pipe(counter).pipe(res);
       await new Promise<void>((resolve) => {
@@ -263,7 +269,7 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
       filters: filtersHit,
       prompts: promptsHit,
       toolCalls,
-      error: null,
+      error: upstream.status >= 400 ? responseHead.trim().slice(0, 500) : null,
     });
   }
 
@@ -289,11 +295,15 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
 import { Transform } from "node:stream";
 
 class TransformCounter extends Transform {
-  constructor(private onChunk: (n: number) => void) {
+  constructor(
+    private onChunk: (n: number) => void,
+    private onHead?: (chunk: Buffer) => void,
+  ) {
     super();
   }
   override _transform(chunk: Buffer, _encoding: string, callback: () => void): void {
     this.onChunk(chunk.length);
+    this.onHead?.(chunk);
     this.push(chunk);
     callback();
   }

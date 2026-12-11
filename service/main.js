@@ -1832,9 +1832,13 @@ function createProxy(deps) {
     });
     res.writeHead(upstream.status, responseHeaders);
     let responseBytes = 0;
+    let responseHead = "";
     if (upstream.body) {
       const counter = new TransformCounter((n) => {
         responseBytes += n;
+      }, (chunk) => {
+        if (responseHead.length < 1000)
+          responseHead += chunk.subarray(0, 1000 - responseHead.length).toString("utf8");
       });
       const nodeStream = Readable.fromWeb(upstream.body);
       nodeStream.pipe(counter).pipe(res);
@@ -1860,7 +1864,7 @@ function createProxy(deps) {
       filters: filtersHit,
       prompts: promptsHit,
       toolCalls,
-      error: null
+      error: upstream.status >= 400 ? responseHead.trim().slice(0, 500) : null
     });
   }
   return {
@@ -1883,12 +1887,15 @@ function createProxy(deps) {
 
 class TransformCounter extends Transform {
   onChunk;
-  constructor(onChunk) {
+  onHead;
+  constructor(onChunk, onHead) {
     super();
     this.onChunk = onChunk;
+    this.onHead = onHead;
   }
   _transform(chunk, _encoding, callback) {
     this.onChunk(chunk.length);
+    this.onHead?.(chunk);
     this.push(chunk);
     callback();
   }
