@@ -30,6 +30,11 @@ OpenCode ──http://127.0.0.1:21778/v1──▶ token-proxy service
   system message. **Default off**: the local OpenCode caveman and ponytail
   plugins already inject every turn. Flip them on here if you want the proxy to
   own injection instead (then disable the local plugins to avoid doubles).
+- **Failover** — when a rewritten request is rejected (400/413/422) or the
+  upstream call fails, the proxy retries once with the original body. If that
+  fails too, chat requests run raw until one upstream response succeeds. The
+  session content is never modified; the response carries
+  `x-token-proxy-failover: raw` and the panel log records it.
 - **Bypass** — send header `X-Token-Proxy: off` on any request to skip
   compression and injection for that call. The `raw` skill does the same for
   one message: its `[[openchamber-raw-bypass]]` marker in the current turn

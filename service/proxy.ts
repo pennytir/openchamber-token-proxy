@@ -46,6 +46,9 @@ const HOP_BY_HOP = new Set([
 // Content encodings Node's fetch decodes before the body reaches us.
 const DECODED_ENCODINGS = new Set(["gzip", "deflate", "br"]);
 
+// Upstream statuses that can mean the rewritten body itself was rejected.
+const RETRY_RAW_STATUSES = new Set([400, 413, 422]);
+
 function isDecodedEncoding(value: string): boolean {
   return value
     .split(",")
@@ -149,6 +152,9 @@ async function forward(
  */
 export function createProxy(deps: ProxyDeps): ProxyHandle {
   const { settings, logger } = deps;
+  // Circuit breaker: after a proxy-attributable failure, requests run raw
+  // until one upstream response succeeds. Nothing is written to the session.
+  let rawMode = false;
 
   const server = createServer((req, res) => {
     void handle(req, res).catch((error: Error) => {
@@ -196,6 +202,7 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
 
     const raw = await readBody(req, MAX_BODY_BYTES);
     let out = raw;
+    let rewrittenBody = false;
 
     let model: string | null = null;
     const filtersHit: string[] = [];
@@ -208,7 +215,7 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
     if (raw.length > 0 && isChatPath(path)) {
       try {
         const body = JSON.parse(raw.toString("utf8")) as unknown;
-        if (!headerBypass && !hasRawBypassMarker(body)) {
+        if (!headerBypass && !rawMode && !hasRawBypassMarker(body)) {
           if (body && typeof body === "object" && "model" in body && typeof (body as { model?: unknown }).model === "string") {
             model = (body as { model: string }).model;
           }
@@ -226,6 +233,7 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
           const rewritten = JSON.stringify(body);
           if (rewritten !== raw.toString("utf8")) {
             out = Buffer.from(rewritten, "utf8");
+            rewrittenBody = true;
           }
         }
       } catch {
@@ -261,15 +269,44 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
     } else if (!headers.authorization && current.upstream.apiKey) {
       headers.authorization = `Bearer ${current.upstream.apiKey}`;
     }
-    headers["content-length"] = String(out.length);
 
     const url = joinUpstreamUrl(current.upstream.baseUrl, path);
 
-    let upstream: Response;
+    const sendUpstream = (body: Buffer): Promise<Response> => {
+      headers["content-length"] = String(body.length);
+      return forward(url, method, headers, body);
+    };
+
+    let upstream: Response | null = null;
+    let failover = false;
+    let failure: Error | null = null;
     try {
-      upstream = await forward(url, method, headers, out);
+      upstream = await sendUpstream(out);
+      if (rewrittenBody && RETRY_RAW_STATUSES.has(upstream.status)) {
+        const rejectedStatus = upstream.status;
+        if (upstream.body) await upstream.body.cancel().catch(() => {});
+        upstream = await sendUpstream(raw);
+        failover = true;
+        console.warn(`[token-proxy] upstream ${rejectedStatus} on rewritten body; retried raw`);
+      }
     } catch (error) {
-      const message = (error as Error)?.message ?? "upstream unreachable";
+      failure = error as Error;
+      if (rewrittenBody) {
+        try {
+          upstream = await sendUpstream(raw);
+          failover = true;
+          console.warn("[token-proxy] upstream failed on rewritten body; retried raw");
+        } catch (retryError) {
+          failure = retryError as Error;
+        }
+      }
+    }
+
+    if (!upstream) {
+      // Even the raw retry failed: open the breaker so the user's retry runs
+      // without the proxy until one upstream response succeeds.
+      rawMode = true;
+      const message = failure?.message ?? "upstream unreachable";
       logger.recordRequest({
         ts: new Date().toISOString(),
         method,
@@ -284,9 +321,13 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
         filters: filtersHit,
         prompts: promptsHit,
         toolCalls,
-        error: message,
+        error: `upstream failed after raw retry (${message}); proxy bypassed until next successful response`,
       });
-      writeJsonError(res, 502, `token-proxy: upstream unreachable (${message})`);
+      writeJsonError(
+        res,
+        502,
+        `token-proxy: upstream unreachable (${message}); retry runs without the proxy until it succeeds`,
+      );
       return;
     }
 
@@ -299,11 +340,13 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
       if (name === "content-encoding" && isDecodedEncoding(value)) return;
       responseHeaders[key] = value;
     });
+    if (failover) responseHeaders["x-token-proxy-failover"] = "raw";
 
     res.writeHead(upstream.status, responseHeaders);
 
     let responseBytes = 0;
     let responseHead = "";
+    let streamFailed = false;
     if (upstream.body) {
       const counter = new TransformCounter(
         (n) => {
@@ -317,6 +360,8 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
       // pipe() forwards data, not errors: one unhandled upstream reset would
       // throw out of the host process and kill every in-flight connection.
       const fail = () => {
+        streamFailed = true;
+        if (rewrittenBody) rawMode = true;
         nodeStream.destroy();
         counter.destroy();
         if (!res.writableEnded) res.destroy();
@@ -338,6 +383,9 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
       res.end();
     }
 
+    // Close the breaker only after a whole response succeeded.
+    if (rawMode && upstream.status < 400 && !streamFailed) rawMode = false;
+
     logger.recordRequest({
       ts: new Date().toISOString(),
       method,
@@ -346,13 +394,21 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
       status: upstream.status,
       durationMs: Date.now() - started,
       bytesIn: raw.length,
-      bytesOut: out.length,
-      savedBytes: compressionSaved,
+      bytesOut: failover ? raw.length : out.length,
+      savedBytes: failover ? 0 : compressionSaved,
       responseBytes,
       filters: filtersHit,
       prompts: promptsHit,
       toolCalls,
-      error: upstream.status >= 400 ? responseHead.trim().slice(0, 500) : null,
+      error: streamFailed
+        ? rewrittenBody
+          ? "upstream stream failed; proxy bypassed until next successful response"
+          : "upstream stream failed"
+        : upstream.status >= 400
+          ? responseHead.trim().slice(0, 500)
+          : failover
+            ? "failover: retried raw"
+            : null,
     });
   }
 

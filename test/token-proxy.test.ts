@@ -219,16 +219,34 @@ let upstreamBody: unknown;
 let upstreamAuth: string | undefined;
 let upstreamGzip = false;
 let upstreamReset = false;
+let upstreamRejectCompressed = false;
+let upstreamResetCount = 0;
+let upstreamRequests = 0;
 
 const upstream = createServer((req, res) => {
   let data = "";
   req.on("data", (c) => (data += c));
   req.on("end", () => {
     upstreamAuth = req.headers.authorization;
+    upstreamRequests += 1;
     try {
       upstreamBody = data ? JSON.parse(data) : null;
     } catch {
       upstreamBody = data;
+    }
+    if (upstreamResetCount > 0) {
+      upstreamResetCount -= 1;
+      req.socket.destroy();
+      return;
+    }
+    if (upstreamRejectCompressed) {
+      const sent = upstreamBody as { messages?: { role: string; content: unknown }[] } | null;
+      const tool = sent?.messages?.find((m) => m.role === "tool")?.content;
+      if (typeof tool === "string" && tool.length < BIG_TOOL_RESULT.length) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "rewritten body rejected" } }));
+        return;
+      }
     }
     if (upstreamReset) {
       upstreamReset = false;
@@ -349,6 +367,70 @@ describe("e2e proxy", () => {
     });
     const second = upstreamBody as { messages: { role: string; content: unknown }[] };
     expect((second.messages.find((m) => m.role === "tool")?.content as string).length).toBeLessThan(BIG_TOOL_RESULT.length);
+  });
+
+  test("raw retry when upstream rejects the rewritten body", async () => {
+    upstreamRejectCompressed = true;
+    upstreamRequests = 0;
+    try {
+      const response = await fetch(`${PROXY_URL}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "m",
+          messages: [
+            { role: "assistant", tool_calls: [{ id: "c3", function: { name: "bash", arguments: "{}" } }] },
+            { role: "tool", tool_call_id: "c3", content: BIG_TOOL_RESULT },
+          ],
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-token-proxy-failover")).toBe("raw");
+      expect(upstreamRequests).toBe(2);
+      const sent = upstreamBody as { messages: { role: string; content: unknown }[] };
+      expect(sent.messages.find((m) => m.role === "tool")?.content).toBe(BIG_TOOL_RESULT);
+    } finally {
+      upstreamRejectCompressed = false;
+    }
+  });
+
+  test("hard failure bypasses until the next successful response", async () => {
+    upstreamResetCount = 2;
+    const body = {
+      model: "m",
+      messages: [
+        { role: "assistant", tool_calls: [{ id: "c4", function: { name: "bash", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c4", content: BIG_TOOL_RESULT },
+      ],
+    };
+    const first = await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(first.status).toBe(502);
+    expect(await first.text()).toContain("without the proxy");
+
+    // Breaker open: the next request is forwarded raw.
+    const second = await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(second.status).toBe(200);
+    const rawSent = upstreamBody as { messages: { role: string; content: unknown }[] };
+    expect(rawSent.messages.find((m) => m.role === "tool")?.content).toBe(BIG_TOOL_RESULT);
+
+    // A successful response closes the breaker.
+    await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const compressed = upstreamBody as { messages: { role: string; content: unknown }[] };
+    expect((compressed.messages.find((m) => m.role === "tool")?.content as string).length).toBeLessThan(
+      BIG_TOOL_RESULT.length,
+    );
   });
 
   test("gzip upstream response is not re-labeled for the client", async () => {

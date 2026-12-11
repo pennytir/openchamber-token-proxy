@@ -1673,6 +1673,7 @@ var HOP_BY_HOP = new Set([
   "accept-encoding"
 ]);
 var DECODED_ENCODINGS = new Set(["gzip", "deflate", "br"]);
+var RETRY_RAW_STATUSES = new Set([400, 413, 422]);
 function isDecodedEncoding(value) {
   return value.split(",").every((part) => DECODED_ENCODINGS.has(part.trim().toLowerCase()));
 }
@@ -1758,6 +1759,7 @@ async function forward(url, method, headers, body) {
 }
 function createProxy(deps) {
   const { settings, logger } = deps;
+  let rawMode = false;
   const server = createServer((req, res) => {
     handle(req, res).catch((error) => {
       const entry = {
@@ -1797,6 +1799,7 @@ function createProxy(deps) {
     const headerBypass = current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off" || !current.proxy.enabled;
     const raw = await readBody(req, MAX_BODY_BYTES);
     let out = raw;
+    let rewrittenBody = false;
     let model = null;
     const filtersHit = [];
     const promptsHit = [];
@@ -1805,7 +1808,7 @@ function createProxy(deps) {
     if (raw.length > 0 && isChatPath(path)) {
       try {
         const body = JSON.parse(raw.toString("utf8"));
-        if (!headerBypass && !hasRawBypassMarker(body)) {
+        if (!headerBypass && !rawMode && !hasRawBypassMarker(body)) {
           if (body && typeof body === "object" && "model" in body && typeof body.model === "string") {
             model = body.model;
           }
@@ -1821,6 +1824,7 @@ function createProxy(deps) {
           const rewritten = JSON.stringify(body);
           if (rewritten !== raw.toString("utf8")) {
             out = Buffer.from(rewritten, "utf8");
+            rewrittenBody = true;
           }
         }
       } catch {
@@ -1852,13 +1856,39 @@ function createProxy(deps) {
     } else if (!headers.authorization && current.upstream.apiKey) {
       headers.authorization = `Bearer ${current.upstream.apiKey}`;
     }
-    headers["content-length"] = String(out.length);
     const url = joinUpstreamUrl(current.upstream.baseUrl, path);
-    let upstream;
+    const sendUpstream = (body) => {
+      headers["content-length"] = String(body.length);
+      return forward(url, method, headers, body);
+    };
+    let upstream = null;
+    let failover = false;
+    let failure = null;
     try {
-      upstream = await forward(url, method, headers, out);
+      upstream = await sendUpstream(out);
+      if (rewrittenBody && RETRY_RAW_STATUSES.has(upstream.status)) {
+        const rejectedStatus = upstream.status;
+        if (upstream.body)
+          await upstream.body.cancel().catch(() => {});
+        upstream = await sendUpstream(raw);
+        failover = true;
+        console.warn(`[token-proxy] upstream ${rejectedStatus} on rewritten body; retried raw`);
+      }
     } catch (error) {
-      const message = error?.message ?? "upstream unreachable";
+      failure = error;
+      if (rewrittenBody) {
+        try {
+          upstream = await sendUpstream(raw);
+          failover = true;
+          console.warn("[token-proxy] upstream failed on rewritten body; retried raw");
+        } catch (retryError) {
+          failure = retryError;
+        }
+      }
+    }
+    if (!upstream) {
+      rawMode = true;
+      const message = failure?.message ?? "upstream unreachable";
       logger.recordRequest({
         ts: new Date().toISOString(),
         method,
@@ -1873,9 +1903,9 @@ function createProxy(deps) {
         filters: filtersHit,
         prompts: promptsHit,
         toolCalls,
-        error: message
+        error: `upstream failed after raw retry (${message}); proxy bypassed until next successful response`
       });
-      writeJsonError(res, 502, `token-proxy: upstream unreachable (${message})`);
+      writeJsonError(res, 502, `token-proxy: upstream unreachable (${message}); retry runs without the proxy until it succeeds`);
       return;
     }
     const responseHeaders = {};
@@ -1887,9 +1917,12 @@ function createProxy(deps) {
         return;
       responseHeaders[key] = value;
     });
+    if (failover)
+      responseHeaders["x-token-proxy-failover"] = "raw";
     res.writeHead(upstream.status, responseHeaders);
     let responseBytes = 0;
     let responseHead = "";
+    let streamFailed = false;
     if (upstream.body) {
       const counter = new TransformCounter((n) => {
         responseBytes += n;
@@ -1899,6 +1932,9 @@ function createProxy(deps) {
       });
       const nodeStream = Readable.fromWeb(upstream.body);
       const fail = () => {
+        streamFailed = true;
+        if (rewrittenBody)
+          rawMode = true;
         nodeStream.destroy();
         counter.destroy();
         if (!res.writableEnded)
@@ -1920,6 +1956,8 @@ function createProxy(deps) {
     } else {
       res.end();
     }
+    if (rawMode && upstream.status < 400 && !streamFailed)
+      rawMode = false;
     logger.recordRequest({
       ts: new Date().toISOString(),
       method,
@@ -1928,13 +1966,13 @@ function createProxy(deps) {
       status: upstream.status,
       durationMs: Date.now() - started,
       bytesIn: raw.length,
-      bytesOut: out.length,
-      savedBytes: compressionSaved,
+      bytesOut: failover ? raw.length : out.length,
+      savedBytes: failover ? 0 : compressionSaved,
       responseBytes,
       filters: filtersHit,
       prompts: promptsHit,
       toolCalls,
-      error: upstream.status >= 400 ? responseHead.trim().slice(0, 500) : null
+      error: streamFailed ? rewrittenBody ? "upstream stream failed; proxy bypassed until next successful response" : "upstream stream failed" : upstream.status >= 400 ? responseHead.trim().slice(0, 500) : failover ? "failover: retried raw" : null
     });
   }
   return {
