@@ -1749,6 +1749,7 @@ function createProxy(deps) {
     const filtersHit = [];
     const promptsHit = [];
     let toolCalls = 0;
+    let compressionSaved = 0;
     if (!bypass && raw.length > 0 && isChatPath(path)) {
       try {
         const body = JSON.parse(raw.toString("utf8"));
@@ -1761,6 +1762,7 @@ function createProxy(deps) {
           const names = Array.from(new Set(compress.hits.map((h) => h.filter)));
           filtersHit.push(...names);
           toolCalls = compress.hits.length;
+          compressionSaved = compress.bytesBefore - compress.bytesAfter;
         }
         promptsHit.push(...injectPrompts(body, path, current));
         const rewritten = JSON.stringify(body);
@@ -1781,7 +1783,7 @@ function createProxy(deps) {
         durationMs: Date.now() - started,
         bytesIn: raw.length,
         bytesOut: out.length,
-        savedBytes: raw.length - out.length,
+        savedBytes: compressionSaved,
         responseBytes: 0,
         filters: filtersHit,
         prompts: promptsHit,
@@ -1812,7 +1814,7 @@ function createProxy(deps) {
         durationMs: Date.now() - started,
         bytesIn: raw.length,
         bytesOut: out.length,
-        savedBytes: raw.length - out.length,
+        savedBytes: compressionSaved,
         responseBytes: 0,
         filters: filtersHit,
         prompts: promptsHit,
@@ -1853,7 +1855,7 @@ function createProxy(deps) {
       durationMs: Date.now() - started,
       bytesIn: raw.length,
       bytesOut: out.length,
-      savedBytes: raw.length - out.length,
+      savedBytes: compressionSaved,
       responseBytes,
       filters: filtersHit,
       prompts: promptsHit,
