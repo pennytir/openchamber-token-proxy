@@ -17,6 +17,7 @@ import {
 } from "../service/settings.js";
 import { compressRequest } from "../service/compress.js";
 import { injectPrompts } from "../service/inject.js";
+import { hasRawBypassMarker, RAW_BYPASS_MARKER } from "../service/proxy.js";
 
 function settingsWith(overrides: Partial<TokenProxySettings> = {}): TokenProxySettings {
   return { ...structuredClone(DEFAULT_SETTINGS), ...overrides };
@@ -169,6 +170,46 @@ describe("injection", () => {
   });
 });
 
+describe("raw bypass", () => {
+  test("marker in the latest user message bypasses", () => {
+    const body = {
+      messages: [
+        { role: "user", content: "earlier" },
+        { role: "assistant", content: "earlier answer" },
+        { role: "user", content: `keep this verbatim ${RAW_BYPASS_MARKER}` },
+      ],
+    };
+    expect(hasRawBypassMarker(body)).toBe(true);
+  });
+
+  test("marker from an earlier turn does not bypass after an assistant reply", () => {
+    const body = {
+      messages: [
+        { role: "user", content: `keep this verbatim ${RAW_BYPASS_MARKER}` },
+        { role: "assistant", content: "done" },
+        { role: "user", content: "next question" },
+      ],
+    };
+    expect(hasRawBypassMarker(body)).toBe(false);
+  });
+
+  test("marker in a tool result of the current turn bypasses", () => {
+    const body = {
+      messages: [
+        { role: "user", content: "earlier" },
+        { role: "assistant", content: "earlier answer" },
+        { role: "assistant", tool_calls: [{ id: "c1", function: { name: "skill", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", content: `skill loaded ${RAW_BYPASS_MARKER}` },
+      ],
+    };
+    expect(hasRawBypassMarker(body)).toBe(true);
+  });
+
+  test("no marker, no bypass", () => {
+    expect(hasRawBypassMarker({ messages: [{ role: "user", content: "plain" }] })).toBe(false);
+  });
+});
+
 // ---- e2e: full proxy against a mock upstream ------------------------------
 
 const home = mkdtempSync(join(tmpdir(), "token-proxy-test-"));
@@ -281,6 +322,33 @@ describe("e2e proxy", () => {
     );
     expect(toolMsg.content).toBe(BIG_TOOL_RESULT);
     expect(app.logger.aggregates().requests).toBe(before + 1);
+  });
+
+  test("raw marker skips compression for one request only", async () => {
+    const body = {
+      model: "m",
+      messages: [
+        { role: "assistant", tool_calls: [{ id: "c2", function: { name: "bash", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c2", content: BIG_TOOL_RESULT },
+        { role: "user", content: `$raw ${RAW_BYPASS_MARKER}` },
+      ],
+    };
+    await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const first = upstreamBody as { messages: { role: string; content: unknown }[] };
+    expect(first.messages.find((m) => m.role === "tool")?.content).toBe(BIG_TOOL_RESULT);
+
+    // The next message has no marker, so compression is back on.
+    await fetch(`${PROXY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, messages: [...body.messages.slice(0, 2), { role: "user", content: "summarize" }] }),
+    });
+    const second = upstreamBody as { messages: { role: string; content: unknown }[] };
+    expect((second.messages.find((m) => m.role === "tool")?.content as string).length).toBeLessThan(BIG_TOOL_RESULT.length);
   });
 
   test("gzip upstream response is not re-labeled for the client", async () => {

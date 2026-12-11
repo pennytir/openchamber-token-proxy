@@ -74,6 +74,56 @@ function isChatPath(path: string): boolean {
   return path.endsWith("/chat/completions") || path.endsWith("/messages") || path.endsWith("/responses");
 }
 
+// The Raw skill embeds this marker. A request whose current turn carries it
+// skips compression and prompt injection for that one request: the proxy is
+// stateless, and the next turn no longer has the marker after the last
+// assistant text, so the bypass does not persist.
+export const RAW_BYPASS_MARKER = "[[openchamber-raw-bypass]]";
+
+function messageText(msg: Record<string, unknown>): string {
+  const chunks: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string") chunks.push(value);
+  };
+  const collectParts = (parts: unknown) => {
+    if (!Array.isArray(parts)) return;
+    for (const part of parts) {
+      if (typeof part !== "object" || part === null) continue;
+      const block = part as Record<string, unknown>;
+      push(block.text);
+      push(block.content);
+      collectParts(block.content);
+    }
+  };
+  push(msg.content);
+  collectParts(msg.content);
+  push(msg.output);
+  collectParts(msg.output);
+  return chunks.join("\n");
+}
+
+/** True when the marker sits after the last assistant text, i.e. in this turn. */
+export function hasRawBypassMarker(body: unknown): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const record = body as Record<string, unknown>;
+  const items = Array.isArray(record.messages)
+    ? record.messages
+    : Array.isArray(record.input)
+      ? record.input
+      : null;
+  if (!items) return false;
+  let lastAssistantText = -1;
+  items.forEach((item, index) => {
+    if (typeof item !== "object" || item === null) return;
+    const msg = item as Record<string, unknown>;
+    if (msg.role === "assistant" && messageText(msg).trim() !== "") lastAssistantText = index;
+  });
+  return items.some((item, index) => {
+    if (index <= lastAssistantText || typeof item !== "object" || item === null) return false;
+    return messageText(item as Record<string, unknown>).includes(RAW_BYPASS_MARKER);
+  });
+}
+
 function writeJsonError(res: ServerResponse, status: number, message: string): void {
   if (!res.headersSent) {
     res.writeHead(status, { "Content-Type": "application/json" });
@@ -140,7 +190,7 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
     // and the content-encoding header would then lie to the client.
     headers["accept-encoding"] = "identity";
 
-    const bypass =
+    const headerBypass =
       (current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off") ||
       !current.proxy.enabled;
 
@@ -155,26 +205,28 @@ export function createProxy(deps: ProxyDeps): ProxyHandle {
     // re-serialization noise, so "saved" stays honest.
     let compressionSaved = 0;
 
-    if (!bypass && raw.length > 0 && isChatPath(path)) {
+    if (raw.length > 0 && isChatPath(path)) {
       try {
         const body = JSON.parse(raw.toString("utf8")) as unknown;
-        if (body && typeof body === "object" && "model" in body && typeof (body as { model?: unknown }).model === "string") {
-          model = (body as { model: string }).model;
-        }
+        if (!headerBypass && !hasRawBypassMarker(body)) {
+          if (body && typeof body === "object" && "model" in body && typeof (body as { model?: unknown }).model === "string") {
+            model = (body as { model: string }).model;
+          }
 
-        const compress = compressRequest(body, current);
-        if (compress) {
-          logger.recordCompression(compress);
-          const names = Array.from(new Set(compress.hits.map((h) => h.filter)));
-          filtersHit.push(...names);
-          toolCalls = compress.hits.length;
-          compressionSaved = compress.bytesBefore - compress.bytesAfter;
-        }
-        promptsHit.push(...injectPrompts(body, path, current));
+          const compress = compressRequest(body, current);
+          if (compress) {
+            logger.recordCompression(compress);
+            const names = Array.from(new Set(compress.hits.map((h) => h.filter)));
+            filtersHit.push(...names);
+            toolCalls = compress.hits.length;
+            compressionSaved = compress.bytesBefore - compress.bytesAfter;
+          }
+          promptsHit.push(...injectPrompts(body, path, current));
 
-        const rewritten = JSON.stringify(body);
-        if (rewritten !== raw.toString("utf8")) {
-          out = Buffer.from(rewritten, "utf8");
+          const rewritten = JSON.stringify(body);
+          if (rewritten !== raw.toString("utf8")) {
+            out = Buffer.from(rewritten, "utf8");
+          }
         }
       } catch {
         // Not JSON, or a shape we don't understand → forward untouched.

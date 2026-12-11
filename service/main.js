@@ -1696,6 +1696,53 @@ function readBody(request, cap) {
 function isChatPath(path) {
   return path.endsWith("/chat/completions") || path.endsWith("/messages") || path.endsWith("/responses");
 }
+var RAW_BYPASS_MARKER = "[[openchamber-raw-bypass]]";
+function messageText(msg) {
+  const chunks = [];
+  const push = (value) => {
+    if (typeof value === "string")
+      chunks.push(value);
+  };
+  const collectParts = (parts) => {
+    if (!Array.isArray(parts))
+      return;
+    for (const part of parts) {
+      if (typeof part !== "object" || part === null)
+        continue;
+      const block = part;
+      push(block.text);
+      push(block.content);
+      collectParts(block.content);
+    }
+  };
+  push(msg.content);
+  collectParts(msg.content);
+  push(msg.output);
+  collectParts(msg.output);
+  return chunks.join(`
+`);
+}
+function hasRawBypassMarker(body) {
+  if (typeof body !== "object" || body === null)
+    return false;
+  const record = body;
+  const items = Array.isArray(record.messages) ? record.messages : Array.isArray(record.input) ? record.input : null;
+  if (!items)
+    return false;
+  let lastAssistantText = -1;
+  items.forEach((item, index) => {
+    if (typeof item !== "object" || item === null)
+      return;
+    const msg = item;
+    if (msg.role === "assistant" && messageText(msg).trim() !== "")
+      lastAssistantText = index;
+  });
+  return items.some((item, index) => {
+    if (index <= lastAssistantText || typeof item !== "object" || item === null)
+      return false;
+    return messageText(item).includes(RAW_BYPASS_MARKER);
+  });
+}
 function writeJsonError(res, status, message) {
   if (!res.headersSent) {
     res.writeHead(status, { "Content-Type": "application/json" });
@@ -1747,7 +1794,7 @@ function createProxy(deps) {
       headers[key] = Array.isArray(value) ? value.join(", ") : String(value);
     }
     headers["accept-encoding"] = "identity";
-    const bypass = current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off" || !current.proxy.enabled;
+    const headerBypass = current.proxy.bypassHeader && req.headers[current.proxy.bypassHeader.toLowerCase()] === "off" || !current.proxy.enabled;
     const raw = await readBody(req, MAX_BODY_BYTES);
     let out = raw;
     let model = null;
@@ -1755,24 +1802,26 @@ function createProxy(deps) {
     const promptsHit = [];
     let toolCalls = 0;
     let compressionSaved = 0;
-    if (!bypass && raw.length > 0 && isChatPath(path)) {
+    if (raw.length > 0 && isChatPath(path)) {
       try {
         const body = JSON.parse(raw.toString("utf8"));
-        if (body && typeof body === "object" && "model" in body && typeof body.model === "string") {
-          model = body.model;
-        }
-        const compress = compressRequest(body, current);
-        if (compress) {
-          logger.recordCompression(compress);
-          const names = Array.from(new Set(compress.hits.map((h) => h.filter)));
-          filtersHit.push(...names);
-          toolCalls = compress.hits.length;
-          compressionSaved = compress.bytesBefore - compress.bytesAfter;
-        }
-        promptsHit.push(...injectPrompts(body, path, current));
-        const rewritten = JSON.stringify(body);
-        if (rewritten !== raw.toString("utf8")) {
-          out = Buffer.from(rewritten, "utf8");
+        if (!headerBypass && !hasRawBypassMarker(body)) {
+          if (body && typeof body === "object" && "model" in body && typeof body.model === "string") {
+            model = body.model;
+          }
+          const compress = compressRequest(body, current);
+          if (compress) {
+            logger.recordCompression(compress);
+            const names = Array.from(new Set(compress.hits.map((h) => h.filter)));
+            filtersHit.push(...names);
+            toolCalls = compress.hits.length;
+            compressionSaved = compress.bytesBefore - compress.bytesAfter;
+          }
+          promptsHit.push(...injectPrompts(body, path, current));
+          const rewritten = JSON.stringify(body);
+          if (rewritten !== raw.toString("utf8")) {
+            out = Buffer.from(rewritten, "utf8");
+          }
         }
       } catch {
         out = raw;

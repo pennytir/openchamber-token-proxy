@@ -31,7 +31,9 @@ OpenCode ──http://127.0.0.1:21778/v1──▶ token-proxy service
   plugins already inject every turn. Flip them on here if you want the proxy to
   own injection instead (then disable the local plugins to avoid doubles).
 - **Bypass** — send header `X-Token-Proxy: off` on any request to skip
-  compression and injection for that call.
+  compression and injection for that call. The `raw` skill does the same for
+  one message: its `[[openchamber-raw-bypass]]` marker in the current turn
+  skips the proxy for that request only.
 - **Logging** — every request records bytes in/out/saved, filters hit, prompts
   injected, tool-call count, upstream status, duration. Aggregates per filter
   and per tool. JSONL history + stats snapshot in
